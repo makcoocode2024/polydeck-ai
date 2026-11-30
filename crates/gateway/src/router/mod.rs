@@ -1,7 +1,7 @@
 //! Request routing and handlers
 
 use crate::{
-    client::{Endpoint, UpstreamClient},
+    client::{buffer_streamed_chat, Endpoint, UpstreamClient},
     config::ResponsesMode,
     failover::FailoverSlot,
     health::{health_check, HealthState},
@@ -13,6 +13,7 @@ use axum::{
     body::Body,
     http::{header, HeaderMap, Response, StatusCode},
     middleware,
+    response::IntoResponse,
     routing::{get, post},
     Extension, Json, Router,
 };
@@ -51,7 +52,7 @@ use polydeck_core::messages_stream::MessagesStreamRepair;
 use respond::{error_from_body, json_error, passthrough_error, response_with_body, sse_error};
 #[cfg(test)]
 use sse::repair_sse_block;
-use sse::{parse_sse_block, passthrough_messages_stream, take_sse_block};
+use sse::{buffer_messages_response, parse_sse_block, passthrough_messages_stream, take_sse_block};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -636,6 +637,57 @@ fn thinking_effort_of(body: &Value, shape: BodyShape) -> Option<String> {
     }
 }
 
+const CLAUDE_CODE_SYNC_MAX_TOKENS: u64 = 16_384;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessagesStreamMode {
+    Json,
+    Sse,
+    BufferedSse,
+}
+
+fn is_claude_code_user_agent(headers: &HeaderMap) -> bool {
+    let product = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|user_agent| user_agent.split_ascii_whitespace().next());
+    product
+        .and_then(|product| product.split_once('/'))
+        .is_some_and(|(name, version)| {
+            !version.is_empty()
+                && (name.eq_ignore_ascii_case("claude-cli")
+                    || name.eq_ignore_ascii_case("claude-code"))
+        })
+}
+
+/// Keep the client's response format separate from the upstream request mode.
+fn prepare_messages_stream(
+    headers: &HeaderMap,
+    body: &mut Value,
+) -> Result<MessagesStreamMode, String> {
+    if body.get("stream").and_then(Value::as_bool) == Some(true) {
+        return Ok(MessagesStreamMode::Sse);
+    }
+    if !is_claude_code_user_agent(headers) {
+        return Ok(MessagesStreamMode::Json);
+    }
+
+    let object = body
+        .as_object_mut()
+        .ok_or("Expected a Messages JSON object")?;
+    if let Some(max_tokens) = object
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .filter(|&max_tokens| max_tokens > CLAUDE_CODE_SYNC_MAX_TOKENS)
+    {
+        return Err(format!(
+            "Claude Code requests with max_tokens above {CLAUDE_CODE_SYNC_MAX_TOKENS} require stream=true (received {max_tokens})"
+        ));
+    }
+    object.insert("stream".into(), Value::Bool(true));
+    Ok(MessagesStreamMode::BufferedSse)
+}
+
 async fn handle_messages(
     Extension(state): Extension<Arc<AppState>>,
     headers: HeaderMap,
@@ -644,9 +696,25 @@ async fn handle_messages(
     state.health.increment_connections();
     let _guard = ConnectionGuard(&state.health);
     debug!("Processing /messages request");
+
+    let stream_mode = match prepare_messages_stream(&headers, &mut body) {
+        Ok(mode) => mode,
+        Err(message) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "type": "error",
+                    "error": { "type": "invalid_request_error", "message": message }
+                })),
+            )
+                .into_response();
+        }
+    };
+    let client_stream = stream_mode == MessagesStreamMode::Sse;
+
     let client_model = route_model(&mut body, &state, BodyShape::Messages, true);
     if state.bridges_messages_to_chat() {
-        return handle_bridged_messages(&state, &headers, body, client_model).await;
+        return handle_bridged_messages(&state, &headers, body, client_model, stream_mode).await;
     }
     // Keep the routed request intact for the relay-specific fallback below.
     // Thinking injection and effort sanitization mutate the native request.
@@ -676,14 +744,10 @@ async fn handle_messages(
             .and_then(|v| v.as_u64()),
         effort,
     );
-    let is_stream = body
-        .get("stream")
-        .and_then(|s| s.as_bool())
-        .unwrap_or(false);
     let start = std::time::Instant::now();
     let attempt = match send_upstream(&state, Endpoint::Messages, &headers, body).await {
         Ok(a) => a,
-        Err(e) => return e.into_response(is_stream),
+        Err(e) => return e.into_response(client_stream),
     };
     if let Some(p) = &attempt.switched_to {
         info!("Request retried on failover provider '{}'", p);
@@ -701,7 +765,7 @@ async fn handle_messages(
         warn!(
             "upstream-error status={} is_stream={} body={}",
             status,
-            is_stream,
+            client_stream,
             raw.chars().take(600).collect::<String>()
         );
         if rejects_messages_dispatch(status, &raw) {
@@ -709,14 +773,29 @@ async fn handle_messages(
                 "Upstream rejected /v1/messages dispatch with {}; retrying through the Chat bridge",
                 status
             );
-            return handle_bridged_messages(&state, &headers, bridge_body, client_model).await;
+            return handle_bridged_messages(
+                &state,
+                &headers,
+                bridge_body,
+                client_model,
+                stream_mode,
+            )
+            .await;
         }
-        return error_from_body(status, raw, is_stream);
+        return error_from_body(status, raw, client_stream);
     }
-    if is_stream {
-        passthrough_messages_stream(upstream_response)
-    } else {
-        passthrough_nonstream(upstream_response, client_model).await
+    match stream_mode {
+        MessagesStreamMode::Sse => passthrough_messages_stream(upstream_response),
+        MessagesStreamMode::Json => passthrough_nonstream(upstream_response, client_model).await,
+        MessagesStreamMode::BufferedSse => {
+            match buffer_messages_response(upstream_response).await {
+                Ok(mut message) => {
+                    restore_client_model(&mut message, client_model.as_deref());
+                    Json(message).into_response()
+                }
+                Err(error) => json_error(StatusCode::BAD_GATEWAY, error),
+            }
+        }
     }
 }
 
@@ -743,6 +822,7 @@ async fn handle_bridged_messages(
     headers: &HeaderMap,
     body: Value,
     client_model: Option<String>,
+    stream_mode: MessagesStreamMode,
 ) -> Response<Body> {
     let converted = match messages_to_chat(&body, state.default_effort_level.as_deref()) {
         Ok(converted) => converted,
@@ -755,8 +835,8 @@ async fn handle_bridged_messages(
         warn!("Messages bridge: {warning}");
     }
 
+    let upstream_stream = converted.stream;
     let chat_body = converted.body;
-    let is_stream = converted.stream;
     let upstream_model = chat_body
         .get("model")
         .and_then(Value::as_str)
@@ -764,7 +844,7 @@ async fn handle_bridged_messages(
         .to_string();
     debug!(
         "messages bridge -> chat/completions model={} stream={}",
-        upstream_model, is_stream
+        upstream_model, upstream_stream
     );
 
     let start = std::time::Instant::now();
@@ -796,10 +876,21 @@ async fn handle_bridged_messages(
     let response_model = client_model
         .filter(|model| !model.is_empty())
         .unwrap_or(upstream_model);
-    if is_stream {
+    if stream_mode == MessagesStreamMode::Sse {
         return messages_stream_from_chat(upstream_response, response_model);
     }
 
+    let upstream_response = if stream_mode == MessagesStreamMode::BufferedSse {
+        let buffered = buffer_streamed_chat(upstream_response, &response_model).await;
+        if !buffered.status().is_success() {
+            let status = buffered.status();
+            let raw = buffered.text().await.unwrap_or_default();
+            return error_from_body(status, raw, false);
+        }
+        buffered
+    } else {
+        upstream_response
+    };
     let chat_response: Value = match upstream_response.json().await {
         Ok(response) => response,
         Err(error) => {
@@ -807,6 +898,16 @@ async fn handle_bridged_messages(
             return json_error(StatusCode::BAD_GATEWAY, "Invalid upstream response");
         }
     };
+    if stream_mode == MessagesStreamMode::BufferedSse
+        && !chat_response
+            .pointer("/choices/0/finish_reason")
+            .is_some_and(Value::is_string)
+    {
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            "Upstream Chat stream ended without a finish reason",
+        );
+    }
     let response = match chat_to_messages(&chat_response, &response_model) {
         Ok(response) => response,
         Err(error) => {
@@ -2365,6 +2466,18 @@ mod tests {
             .body(reqwest::Body::wrap_stream(stream))
             .unwrap();
         reqwest::Response::from(inner)
+    }
+
+    #[tokio::test]
+    async fn buffered_messages_rejects_a_truncated_stream() {
+        let upstream = upstream_streaming(vec![concat!(
+            r#"event: message_start"#,
+            "\n",
+            r#"data: {"type":"message_start","message":{"content":[]}}"#,
+            "\n\n"
+        )]);
+        let error = buffer_messages_response(upstream).await.unwrap_err();
+        assert!(error.contains("before message_stop"), "{error}");
     }
 
     async fn collect_body(resp: Response<Body>) -> String {

@@ -1,5 +1,11 @@
 # Changelog
 
+## [2.2.7] - 2026-11-30
+
+### Changed
+- 网关识别 Claude Code User-Agent，并对 Messages 请求启用上游流式传输。
+- Claude Code 同步请求的 `max_tokens` 超过 16,384 时，网关在转发前返回 HTTP 400 并提示使用 `stream: true`。阈值内的同步请求由网关聚合流式响应，继续返回 Messages JSON。
+
 ## [2.2.6] - 2026-11-22
 
 ### Changed

@@ -600,7 +600,7 @@ impl UpstreamClient {
 ///
 /// A read failure is reported as a 502 rather than swallowed: the caller's
 /// retry and error handling both key off the status.
-async fn buffer_streamed_chat(response: Response, requested_model: &str) -> Response {
+pub(crate) async fn buffer_streamed_chat(response: Response, requested_model: &str) -> Response {
     let status = response.status();
     let raw = match response.text().await {
         Ok(text) => text,

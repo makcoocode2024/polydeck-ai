@@ -9,10 +9,11 @@ use axum::{
     http::{header, Response, StatusCode},
 };
 use bytes::Bytes;
+use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use polydeck_core::messages_stream::{Emit, MessagesStreamRepair};
-use serde_json::Value;
-use std::convert::Infallible;
+use serde_json::{json, Map, Value};
+use std::{collections::BTreeMap, convert::Infallible};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, warn};
 
@@ -89,6 +90,194 @@ pub(super) fn repair_sse_block(repair: &mut MessagesStreamRepair, block: Vec<u8>
             out.push(block);
             out
         }
+    }
+}
+
+/// Assemble a native Messages reply for a synchronous caller whose upstream
+/// request was forced to stream. Some compatible endpoints still return JSON.
+pub(super) async fn buffer_messages_response(response: reqwest::Response) -> Result<Value, String> {
+    let is_sse = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"));
+    if !is_sse {
+        let message: Value = response
+            .json()
+            .await
+            .map_err(|error| format!("Invalid upstream Messages response: {error}"))?;
+        return if message.get("content").is_some_and(Value::is_array) {
+            Ok(message)
+        } else {
+            Err("Upstream JSON response is missing Messages content".into())
+        };
+    }
+
+    let mut events = response.bytes_stream().eventsource();
+    let mut message = None;
+    let mut blocks = BTreeMap::<u64, BufferedContentBlock>::new();
+    while let Some(event) = events.next().await {
+        let event =
+            event.map_err(|error| format!("Failed to read upstream Messages stream: {error}"))?;
+        let mut data: Value = serde_json::from_str(&event.data)
+            .map_err(|error| format!("Invalid Messages stream event: {error}"))?;
+        let kind = if event.event == "message" {
+            data.get("type").and_then(Value::as_str).unwrap_or_default()
+        } else {
+            &event.event
+        };
+        match kind {
+            "message_start" => {
+                message = Some(
+                    data.get_mut("message")
+                        .and_then(Value::as_object_mut)
+                        .map(std::mem::take)
+                        .ok_or("Messages stream has an invalid message_start")?,
+                );
+            }
+            "content_block_start" => {
+                let index = data["index"]
+                    .as_u64()
+                    .ok_or("Messages stream block is missing its index")?;
+                let fields = data
+                    .get_mut("content_block")
+                    .and_then(Value::as_object_mut)
+                    .map(std::mem::take)
+                    .ok_or("Messages stream has an invalid content_block_start")?;
+                blocks.insert(
+                    index,
+                    BufferedContentBlock {
+                        fields,
+                        partial_json: String::new(),
+                    },
+                );
+            }
+            "content_block_delta" => {
+                let index = data["index"]
+                    .as_u64()
+                    .ok_or("Messages stream block is missing its index")?;
+                let block = blocks
+                    .get_mut(&index)
+                    .ok_or("Messages stream sent a delta before its content block")?;
+                let delta = data
+                    .get_mut("delta")
+                    .ok_or("Messages content block delta is missing")?;
+                block.apply_delta(delta)?;
+            }
+            "message_delta" => {
+                let message = message
+                    .as_mut()
+                    .ok_or("Messages stream sent a delta before message_start")?;
+                if let Some(delta) = data.get_mut("delta").and_then(Value::as_object_mut) {
+                    message.extend(std::mem::take(delta));
+                }
+                if let Some(usage) = data.get_mut("usage").and_then(Value::as_object_mut) {
+                    let target = message.entry("usage").or_insert(Value::Null);
+                    if target.is_null() {
+                        *target = json!({});
+                    }
+                    let target = target
+                        .as_object_mut()
+                        .ok_or("Messages stream usage is not an object")?;
+                    target.extend(
+                        std::mem::take(usage)
+                            .into_iter()
+                            .filter(|(_, count)| !count.is_null()),
+                    );
+                }
+            }
+            "message_stop" => {
+                let mut message = message.ok_or("Messages stream is missing message_start")?;
+                if !blocks.is_empty() {
+                    let content = blocks
+                        .into_values()
+                        .map(BufferedContentBlock::finish)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    message.insert("content".into(), Value::Array(content));
+                }
+                let has_tool_use = message
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .ok_or("Messages stream is missing message content")?
+                    .iter()
+                    .any(|block| block["type"] == "tool_use");
+                if message.get("stop_reason").is_none_or(Value::is_null) {
+                    let reason = if has_tool_use { "tool_use" } else { "end_turn" };
+                    message.insert("stop_reason".into(), Value::String(reason.into()));
+                }
+                return Ok(Value::Object(message));
+            }
+            "error" => {
+                return Err(data
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Upstream Messages stream returned an error")
+                    .to_string());
+            }
+            _ => {}
+        }
+    }
+    Err("Messages stream ended before message_stop".into())
+}
+
+struct BufferedContentBlock {
+    fields: Map<String, Value>,
+    partial_json: String,
+}
+
+impl BufferedContentBlock {
+    fn apply_delta(&mut self, delta: &mut Value) -> Result<(), String> {
+        let field = match delta["type"].as_str().unwrap_or_default() {
+            "text_delta" => "text",
+            "thinking_delta" => "thinking",
+            "signature_delta" => "signature",
+            "input_json_delta" => {
+                let fragment = delta["partial_json"]
+                    .as_str()
+                    .ok_or("Invalid Messages input_json_delta")?;
+                self.partial_json.push_str(fragment);
+                return Ok(());
+            }
+            "citations_delta" => {
+                let citation = delta
+                    .get_mut("citation")
+                    .filter(|value| value.is_object())
+                    .ok_or("Invalid Messages citations_delta")?
+                    .take();
+                let citations = self.fields.entry("citations").or_insert(Value::Null);
+                if citations.is_null() {
+                    *citations = Value::Array(Vec::new());
+                }
+                citations
+                    .as_array_mut()
+                    .ok_or("Messages block citations are not an array")?
+                    .push(citation);
+                return Ok(());
+            }
+            kind => return Err(format!("Unsupported Messages content block delta: {kind}")),
+        };
+        let fragment = delta[field]
+            .as_str()
+            .ok_or("Invalid Messages content block text delta")?;
+        let target = self
+            .fields
+            .entry(field)
+            .or_insert_with(|| Value::String(String::new()));
+        let Value::String(text) = target else {
+            return Err(format!("Messages block {field} is not a string"));
+        };
+        text.push_str(fragment);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Value, String> {
+        if !self.partial_json.is_empty() {
+            let input = serde_json::from_str::<Map<String, Value>>(&self.partial_json)
+                .map_err(|error| format!("Invalid streamed tool input JSON: {error}"))?;
+            self.fields.insert("input".into(), Value::Object(input));
+        }
+        Ok(Value::Object(self.fields))
     }
 }
 
